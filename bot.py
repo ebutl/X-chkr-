@@ -46,12 +46,19 @@ VIDEOS = [
     "https://files.catbox.moe/4s3c6q.mp4",
 ]
 
-CHECK_TIMEOUT      = 45
-CONNECT_TIMEOUT    = 10
-SOCK_READ_TIMEOUT  = 30
-CARD_COOLDOWN_SEC  = 1.5
-MASS_CONCURRENCY   = 6
-MASS_EDIT_INTERVAL = 1.2
+# ── CONCURRENCY (tuned for 12 CPU / 96 GB — all env-overridable) ─────────────
+CHECK_TIMEOUT       = int(os.getenv("CHECK_TIMEOUT", "45"))
+CONNECT_TIMEOUT     = int(os.getenv("CONNECT_TIMEOUT", "10"))
+SOCK_READ_TIMEOUT   = int(os.getenv("SOCK_READ_TIMEOUT", "30"))
+CARD_COOLDOWN_SEC   = float(os.getenv("CARD_COOLDOWN_SEC", "1.5"))
+MASS_CONCURRENCY    = int(os.getenv("MASS_CONCURRENCY", "50"))          # was 6
+MASS_EDIT_INTERVAL  = float(os.getenv("MASS_EDIT_INTERVAL", "1.2"))
+HTTP_POOL_LIMIT     = int(os.getenv("HTTP_POOL_LIMIT", "2000"))         # was 200
+HTTP_PER_HOST       = int(os.getenv("HTTP_PER_HOST", "300"))            # new
+PROXY_CHECK_CONC    = int(os.getenv("PROXY_CHECK_CONC", "100"))         # was 10
+SITE_CHECK_CONC     = int(os.getenv("SITE_CHECK_CONC", "50"))           # was 10
+BROADCAST_DELAY     = float(os.getenv("BROADCAST_DELAY", "0.03"))       # was 0.05
+DB_POOL_CACHE_MB    = int(os.getenv("DB_POOL_CACHE_MB", "256"))         # new
 
 DEFAULT_PLANS = {
     "free":   {"name": "FREE",    "limit": 5000,   "batch": 1000,  "price_usd": 0,  "days": 0},
@@ -96,7 +103,7 @@ EMOJI = {
     "bank": "5240428351063081133", "globe": "5246734896356936944",
     "lock": "5794265835581219427", "unlock": "5794370297775791437",
     "key": "5796157163084718357", "user": "5796688927280602292",
-    # extra aliases
+    # aliases
     "loading": "5895713431264170680", "smile":   "5893450623449305489",
     "online":  "5904238507555033712", "chat":    "5902016123972358349",
 }
@@ -133,7 +140,11 @@ def _get_conn() -> sqlite3.Connection:
         _conn = sqlite3.connect(DB_PATH, timeout=60, check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
+        _conn.execute("PRAGMA synchronous=NORMAL")
         _conn.execute("PRAGMA busy_timeout=60000")
+        _conn.execute(f"PRAGMA cache_size=-{DB_POOL_CACHE_MB * 1024}")
+        _conn.execute("PRAGMA temp_store=MEMORY")
+        _conn.execute("PRAGMA mmap_size=268435456")
     return _conn
 
 @contextmanager
@@ -280,7 +291,12 @@ def http():
     global _http
     if _http is None or _http.closed:
         _http = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=200, ttl_dns_cache=300, ssl=False),
+            connector=aiohttp.TCPConnector(
+                limit=HTTP_POOL_LIMIT,
+                limit_per_host=HTTP_PER_HOST,
+                ttl_dns_cache=600,
+                ssl=False,
+            ),
             timeout=aiohttp.ClientTimeout(total=CHECK_TIMEOUT, connect=CONNECT_TIMEOUT, sock_read=SOCK_READ_TIMEOUT))
     return _http
 
@@ -430,7 +446,7 @@ async def check_site_live(url: str) -> bool:
 async def validate_and_save_proxies(uid, proxies):
     live, dead = [], []
     latencies: Dict[str, float] = {}
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(PROXY_CHECK_CONC)
     async def one(p):
         async with sem:
             ok, lat = await check_proxy_live(p)
@@ -1261,7 +1277,7 @@ async def cmd_checksites(msg: Message, uid: int = None):
     if not sites:
         return await msg.answer(f"{pe('error1')} No sites configured")
     m = await msg.answer(f"{pe('loading')} <b>Checking {len(sites)} site(s)...</b>")
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(SITE_CHECK_CONC)
     results = []
     async def one(s):
         async with sem:
@@ -1359,7 +1375,7 @@ async def cmd_broadcast(msg: Message, uid: int = None):
         try:
             await bot.send_message(u, arg[1])
             ok += 1
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(BROADCAST_DELAY)
         except Exception: pass
     await msg.answer(f"{pe('send')} <b>Sent to</b> {ok}/{len(uids)}")
 
@@ -1552,7 +1568,7 @@ async def _process_admin_input(msg: Message, uid: int, state: dict, text: str):
         await msg.answer(f"{pe('check')} Worker URL set: <code>{esc(text.strip())}</code>")
     elif t == "worker_key":
         set_setting("worker_key", text.strip())
-        await msg.answer(f"{pe('check')} Worker key saved (stored, use in API if needed)")
+        await msg.answer(f"{pe('check')} Worker key saved")
     else:
         await msg.answer(f"{pe('error1')} Unknown state")
 
@@ -1602,7 +1618,6 @@ async def handle_cb(cb: CallbackQuery):
         await cb.answer("Saved ✓")
         return
 
-    # ── Menu callbacks ───────────────────────────────────────────────────────
     if data == "menu_checker":
         await cb.message.answer(f"{pe('bolt')} <b>Use /sh &lt;cc&gt; or /msh &lt;list&gt;</b>")
     elif data == "menu_plans":
@@ -1616,7 +1631,6 @@ async def handle_cb(cb: CallbackQuery):
     elif data == "menu_fb":
         await cb.message.answer(f"{pe('chat')} <b>Use /feedback &lt;text&gt;</b>")
 
-    # ── Admin panel root ────────────────────────────────────────────────────
     elif data == "admin_panel":
         if not is_admin(uid):
             await cb.answer("Admin only", show_alert=True)
@@ -1629,7 +1643,6 @@ async def handle_cb(cb: CallbackQuery):
         await cb.answer()
         return
 
-    # ── Admin submenus & actions ────────────────────────────────────────────
     elif data.startswith("adm:"):
         if not is_admin(uid):
             await cb.answer("Admin only", show_alert=True)
@@ -1731,8 +1744,7 @@ async def handle_cb(cb: CallbackQuery):
             _pending_state[uid] = {"type": "worker_url"}
             await cb.message.answer(
                 f"{pe('globe')} <b>Worker URL</b>\n"
-                f"Send full URL like <code>http://1.2.3.4:8081/check</code>.\n"
-                f"Use /cancel to abort.")
+                f"Send full URL like <code>http://1.2.3.4:8081/check</code>.\nUse /cancel to abort.")
             await cb.answer()
             return
 
@@ -1740,7 +1752,7 @@ async def handle_cb(cb: CallbackQuery):
             _pending_state[uid] = {"type": "worker_key"}
             await cb.message.answer(
                 f"{pe('key')} <b>Worker Key</b>\n"
-                f"Send API key (stored as setting).\nUse /cancel to abort.")
+                f"Send API key.\nUse /cancel to abort.")
             await cb.answer()
             return
 
@@ -1794,7 +1806,6 @@ async def handle_text(msg: Message):
     if not text:
         return
 
-    # Pending state captures next message first
     if uid in _pending_state:
         state = _pending_state.pop(uid)
         await _process_admin_input(msg, uid, state, text)
@@ -1848,6 +1859,14 @@ async def main():
         BotCommand(command="cancel", description="Cancel mass"),
         BotCommand(command="admin", description="Admin panel"),
     ])
+
+    # ✅ FIX: clear any stale webhook before polling (this was causing TelegramConflictError)
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        log.info("webhook cleared (drop_pending_updates=True)")
+    except Exception as e:
+        log.warning(f"delete_webhook failed: {e}")
+
     health = await start_health_server()
     try:
         await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
