@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: xchecker-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        value: 8702055342
+      - key: OWNER_USERNAME
+        value: Senselessme
+      - key: OWNER_NAME
+        value: Noval
+      - key: PYTHON_VERSION
+        value: 3.11.0
