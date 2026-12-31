@@ -46,19 +46,18 @@ VIDEOS = [
     "https://files.catbox.moe/4s3c6q.mp4",
 ]
 
-# ── CONCURRENCY (tuned for 12 CPU / 96 GB — all env-overridable) ─────────────
 CHECK_TIMEOUT       = int(os.getenv("CHECK_TIMEOUT", "45"))
 CONNECT_TIMEOUT     = int(os.getenv("CONNECT_TIMEOUT", "10"))
 SOCK_READ_TIMEOUT   = int(os.getenv("SOCK_READ_TIMEOUT", "30"))
 CARD_COOLDOWN_SEC   = float(os.getenv("CARD_COOLDOWN_SEC", "1.5"))
-MASS_CONCURRENCY    = int(os.getenv("MASS_CONCURRENCY", "50"))          # was 6
+MASS_CONCURRENCY    = int(os.getenv("MASS_CONCURRENCY", "50"))
 MASS_EDIT_INTERVAL  = float(os.getenv("MASS_EDIT_INTERVAL", "1.2"))
-HTTP_POOL_LIMIT     = int(os.getenv("HTTP_POOL_LIMIT", "2000"))         # was 200
-HTTP_PER_HOST       = int(os.getenv("HTTP_PER_HOST", "300"))            # new
-PROXY_CHECK_CONC    = int(os.getenv("PROXY_CHECK_CONC", "100"))         # was 10
-SITE_CHECK_CONC     = int(os.getenv("SITE_CHECK_CONC", "50"))           # was 10
-BROADCAST_DELAY     = float(os.getenv("BROADCAST_DELAY", "0.03"))       # was 0.05
-DB_POOL_CACHE_MB    = int(os.getenv("DB_POOL_CACHE_MB", "256"))         # new
+HTTP_POOL_LIMIT     = int(os.getenv("HTTP_POOL_LIMIT", "2000"))
+HTTP_PER_HOST       = int(os.getenv("HTTP_PER_HOST", "300"))
+PROXY_CHECK_CONC    = int(os.getenv("PROXY_CHECK_CONC", "100"))
+SITE_CHECK_CONC     = int(os.getenv("SITE_CHECK_CONC", "25"))
+BROADCAST_DELAY     = float(os.getenv("BROADCAST_DELAY", "0.03"))
+DB_POOL_CACHE_MB    = int(os.getenv("DB_POOL_CACHE_MB", "256"))
 
 DEFAULT_PLANS = {
     "free":   {"name": "FREE",    "limit": 5000,   "batch": 1000,  "price_usd": 0,  "days": 0},
@@ -66,6 +65,8 @@ DEFAULT_PLANS = {
     "max":    {"name": "MAX",     "limit": 50000,  "batch": 10000, "price_usd": 7,  "days": 30},
     "unl":    {"name": "MAX UNL", "limit": 100000, "batch": 20000, "price_usd": 10, "days": 30},
 }
+
+DEFAULT_TEST_CARD = "4111111111111111|12|30|123"
 
 # ── EMOJI ────────────────────────────────────────────────────────────────────
 EMOJI = {
@@ -103,7 +104,6 @@ EMOJI = {
     "bank": "5240428351063081133", "globe": "5246734896356936944",
     "lock": "5794265835581219427", "unlock": "5794370297775791437",
     "key": "5796157163084718357", "user": "5796688927280602292",
-    # aliases
     "loading": "5895713431264170680", "smile":   "5893450623449305489",
     "online":  "5904238507555033712", "chat":    "5902016123972358349",
 }
@@ -177,7 +177,8 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS sites (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            url TEXT UNIQUE, status TEXT DEFAULT 'unknown', added_by INTEGER, ts TEXT
+            url TEXT UNIQUE, status TEXT DEFAULT 'live', added_by INTEGER, ts TEXT,
+            price REAL DEFAULT 0, currency TEXT DEFAULT 'USD', checked_at TEXT DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS force_channels (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +200,13 @@ def init_db():
             uid INTEGER, cc TEXT, ts TEXT, PRIMARY KEY (uid, cc)
         );
         """)
+        # migrations for existing DBs
+        for col, coldef in [("price", "REAL DEFAULT 0"),
+                            ("currency", "TEXT DEFAULT 'USD'"),
+                            ("checked_at", "TEXT DEFAULT ''")]:
+            try: c.execute(f"ALTER TABLE sites ADD COLUMN {col} {coldef}")
+            except sqlite3.OperationalError: pass
+
         for k, v in [
             ("maintenance", "0"),
             ("notify_channel", ""),
@@ -208,6 +216,8 @@ def init_db():
             ("worker_key", ""),
             ("plans", json.dumps(DEFAULT_PLANS)),
             ("bot_locked", "0"),
+            ("test_card", DEFAULT_TEST_CARD),
+            ("test_proxy", ""),
         ]:
             c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)", (k, v))
         now = datetime.now(timezone.utc).isoformat()
@@ -292,11 +302,8 @@ def http():
     if _http is None or _http.closed:
         _http = aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(
-                limit=HTTP_POOL_LIMIT,
-                limit_per_host=HTTP_PER_HOST,
-                ttl_dns_cache=600,
-                ssl=False,
-            ),
+                limit=HTTP_POOL_LIMIT, limit_per_host=HTTP_PER_HOST,
+                ttl_dns_cache=600, ssl=False),
             timeout=aiohttp.ClientTimeout(total=CHECK_TIMEOUT, connect=CONNECT_TIMEOUT, sock_read=SOCK_READ_TIMEOUT))
     return _http
 
@@ -355,24 +362,95 @@ def country_flag(code):
     if not code or len(code) != 2 or not code.isalpha(): return "🌍"
     return chr(0x1F1E6 + ord(code[0].upper()) - 65) + chr(0x1F1E6 + ord(code[1].upper()) - 65)
 
+# ── BIN LOOKUP (multi-source + cache) ────────────────────────────────────────
+_bin_cache: Dict[str, Dict[str, Any]] = {}
+
 async def lookup_bin(bin6):
     bin6 = re.sub(r"\D", "", bin6 or "")[:6]
-    if len(bin6) < 6: return {"error": "invalid bin"}
+    if len(bin6) < 6:
+        return {"error": "invalid bin"}
+    if bin6 in _bin_cache:
+        return _bin_cache[bin6]
+    if len(_bin_cache) > 10000:
+        _bin_cache.clear()
+
+    result: Optional[Dict[str, Any]] = None
+
+    # Source 1: bins.antipublic.cc
     try:
-        async with http().get(f"https://lookup.binlist.net/{bin6}",
-                              headers={"Accept-Version": "3"},
-                              timeout=aiohttp.ClientTimeout(total=6)) as r:
+        async with http().get(f"https://bins.antipublic.cc/bins/{bin6}",
+                              timeout=aiohttp.ClientTimeout(total=8)) as r:
             if r.status == 200:
-                d = await r.json()
-                return {
-                    "bin": bin6, "brand": str(d.get("scheme") or "N/A").upper(),
-                    "level": str(d.get("brand") or "N/A"), "type": str(d.get("type") or "N/A").upper(),
-                    "bank": str((d.get("bank") or {}).get("name") or "N/A"),
-                    "country": str((d.get("country") or {}).get("name") or "N/A"),
-                    "country_code": str((d.get("country") or {}).get("alpha2") or ""),
-                    "flag": country_flag((d.get("country") or {}).get("alpha2") or ""),
-                }
-    except: pass
+                d = await r.json(content_type=None)
+                if isinstance(d, dict):
+                    brand = d.get("brand") or d.get("scheme")
+                    if brand and str(brand).upper() not in ("N/A", "UNKNOWN", "NULL", "NONE", ""):
+                        cn = d.get("country_name") or d.get("country") or "N/A"
+                        cc2 = d.get("country_code") or ""
+                        if isinstance(cn, dict):
+                            cc2 = cn.get("code") or cn.get("a2") or ""
+                            cn = cn.get("name") or "N/A"
+                        result = {
+                            "bin": bin6, "brand": str(brand).upper(),
+                            "level": str(d.get("level") or d.get("tier") or "N/A").upper(),
+                            "type": str(d.get("type") or "N/A").upper(),
+                            "bank": str(d.get("bank") or d.get("issuer") or "N/A"),
+                            "country": str(cn or "N/A"), "country_code": str(cc2 or ""),
+                            "flag": country_flag(str(cc2 or "")),
+                        }
+    except Exception as e:
+        log.debug(f"antipublic: {e}")
+
+    # Source 2: binlist.net
+    if not result:
+        try:
+            async with http().get(f"https://lookup.binlist.net/{bin6}",
+                                  headers={"Accept-Version": "3"},
+                                  timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status == 200:
+                    d = await r.json()
+                    if isinstance(d, dict):
+                        sc = d.get("scheme")
+                        if sc and str(sc).upper() not in ("N/A", "UNKNOWN", "NULL", ""):
+                            co = d.get("country") or {}
+                            result = {
+                                "bin": bin6, "brand": str(sc).upper(),
+                                "level": str(d.get("brand") or "N/A"),
+                                "type": str(d.get("type") or "N/A").upper(),
+                                "bank": str((d.get("bank") or {}).get("name") or "N/A"),
+                                "country": str(co.get("name") or "N/A"),
+                                "country_code": str(co.get("alpha2") or ""),
+                                "flag": country_flag(co.get("alpha2") or ""),
+                            }
+        except Exception as e:
+            log.debug(f"binlist: {e}")
+
+    # Source 3: handyapi
+    if not result:
+        try:
+            async with http().get(f"https://data.handyapi.com/bin/{bin6}",
+                                  timeout=aiohttp.ClientTimeout(total=6)) as r:
+                if r.status == 200:
+                    d = await r.json(content_type=None)
+                    if isinstance(d, dict):
+                        sc = d.get("Scheme")
+                        if sc and str(sc).upper() not in ("N/A", "UNKNOWN", "NULL", ""):
+                            co = d.get("Country") or {}
+                            result = {
+                                "bin": bin6, "brand": str(sc).upper(),
+                                "level": str(d.get("CardTier") or "N/A"),
+                                "type": str(d.get("Type") or "N/A").upper(),
+                                "bank": str(d.get("Issuer") or "N/A"),
+                                "country": str(co.get("Name") or "N/A"),
+                                "country_code": str(co.get("A2") or ""),
+                                "flag": country_flag(co.get("A2") or ""),
+                            }
+        except Exception as e:
+            log.debug(f"handyapi: {e}")
+
+    if result:
+        _bin_cache[bin6] = result
+        return result
     return {"error": "BIN not found"}
 
 # ── PROXY / SITE MANAGEMENT ──────────────────────────────────────────────────
@@ -401,11 +479,15 @@ def add_site(url, added_by=0):
     for p in ("https://", "http://"):
         if u.startswith(p): u = u[len(p):]
     u = u.split("/")[0].strip()
-    if not u or "." not in u: return False
+    if not u or "." not in u: return "invalid"
     with db() as c:
-        c.execute("INSERT OR IGNORE INTO sites(url, status, added_by, ts) VALUES (?, 'live', ?, ?)",
+        existing = c.execute("SELECT 1 FROM sites WHERE url=?", (u,)).fetchone()
+        if existing:
+            c.execute("UPDATE sites SET status='live' WHERE url=?", (u,))
+            return "revived"
+        c.execute("INSERT INTO sites(url, status, added_by, ts) VALUES (?, 'live', ?, ?)",
                   (u, added_by, datetime.now(timezone.utc).isoformat()))
-    return True
+    return "added"
 
 def del_site(url: str) -> bool:
     u = url.strip().lower()
@@ -416,8 +498,21 @@ def del_site(url: str) -> bool:
         return c.execute("DELETE FROM sites WHERE url=?", (u,)).rowcount > 0
 
 def get_sites():
+    """Only live sites — used for rotation during checks."""
     with db() as c:
-        return [r["url"] for r in c.execute("SELECT url FROM sites WHERE status='live' ORDER BY id").fetchall()]
+        return [r["url"] for r in c.execute(
+            "SELECT url FROM sites WHERE status='live' ORDER BY id").fetchall()]
+
+def get_sites_all():
+    with db() as c:
+        return [dict(r) for r in c.execute(
+            "SELECT url, status, price, currency, checked_at FROM sites ORDER BY id").fetchall()]
+
+def update_site_check(url, status, price, currency):
+    with db() as c:
+        c.execute("UPDATE sites SET status=?, price=?, currency=?, checked_at=? WHERE url=?",
+                  (status, float(price), currency or "USD",
+                   datetime.now(timezone.utc).isoformat(), url))
 
 def rotate_site(uid):
     sites = get_sites()
@@ -435,13 +530,6 @@ async def check_proxy_live(proxy):
                 if any(c.isdigit() for c in txt): return True, round(time.time() - t0, 2)
     except: pass
     return False, 0.0
-
-async def check_site_live(url: str) -> bool:
-    try:
-        async with http().get(f"https://{url}", timeout=aiohttp.ClientTimeout(total=8)) as r:
-            return r.status < 500
-    except Exception:
-        return False
 
 async def validate_and_save_proxies(uid, proxies):
     live, dead = [], []
@@ -487,7 +575,7 @@ def parse_api_response(data: Dict[str, Any]) -> Dict[str, Any]:
         cls = "approved"
     elif "PROXY" in up or "TIMEOUT" in up or "CANNOT CONNECT" in up or "I/O" in up:
         cls = "proxy_error"
-    elif "NO_PRODUCT" in up or "SITE" in up or "404" in up:
+    elif "NO_PRODUCT" in up or "SITE" in up or "404" in up or "DOES NOT EXIST" in up:
         cls = "site_error"
     elif "RATE" in up or "LIMIT" in up:
         cls = "rate_limited"
@@ -530,6 +618,34 @@ async def call_checker(cc: str, proxy: str, uid: int, retries: int = 2) -> Dict[
                     "gateway": "Shopify", "_proxy": proxy, "_time": round(time.time() - t0, 2), "_site": site}
     return {"cls": "error", "response": "retries exhausted", "amount": 0.0, "currency": "USD",
             "gateway": "Shopify", "_proxy": proxy, "_time": round(time.time() - t0, 2), "_site": site}
+
+async def check_site_via_api(site: str, test_card: str, proxy: str = "") -> Dict[str, Any]:
+    """Call the checker API with a test card for a specific site to verify + read price."""
+    base = get_setting("worker_url", API_BASE)
+    params = {"cc": test_card, "site": site, "proxy": proxy or ""}
+    url = base + "?" + urllib.parse.urlencode(params, safe="|")
+    try:
+        async with http().get(url) as r:
+            text = await r.text(errors="ignore")
+            try: data = json.loads(text)
+            except: data = {"Status": "ERROR", "Message": text[:200]}
+            return parse_api_response(data)
+    except asyncio.TimeoutError:
+        return {"cls": "timeout", "response": "timeout", "amount": 0.0, "currency": "USD"}
+    except Exception as e:
+        return {"cls": "error", "response": str(e)[:120], "amount": 0.0, "currency": "USD"}
+
+def determine_site_status(res: Dict[str, Any]) -> Dict[str, Any]:
+    cls = res.get("cls", "error")
+    amount = float(res.get("amount", 0) or 0)
+    currency = res.get("currency", "USD")
+    if cls == "site_error":
+        return {"status": "dead", "price": 0.0, "currency": "USD"}
+    elif cls in ("proxy_error", "timeout", "error", "rate_limited"):
+        return {"status": "unknown", "price": 0.0, "currency": "USD"}
+    else:
+        # declined / approved / charged → site responded with data, so it's live
+        return {"status": "live", "price": amount, "currency": currency}
 
 def is_hit(cls): return cls in ("charged", "approved", "approved_nsf", "approved_ccn", "approved_3ds")
 
@@ -758,8 +874,10 @@ def channels_kb():
 
 def settings_kb():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [pbtn("Worker URL", icon="globe", color="primary", callback_data="adm:worker")],
-        [pbtn("Worker Key", icon="key", color="primary", callback_data="adm:workerkey")],
+        [pbtn("Worker URL", icon="globe", color="primary", callback_data="adm:worker"),
+         pbtn("Worker Key", icon="key", color="primary", callback_data="adm:workerkey")],
+        [pbtn("Test Card", icon="card", color="success", callback_data="adm:testcard"),
+         pbtn("Test Proxy", icon="globe", color="success", callback_data="adm:testproxy")],
         [pbtn("← Back", icon="cross", color="danger", callback_data="admin_panel")],
     ])
 
@@ -770,6 +888,8 @@ def admin_text():
     fb = get_setting("feedback_group", "") or "—"
     notify = get_setting("notify_channel", "") or "—"
     worker = get_setting("worker_url", API_BASE)
+    tc = get_setting("test_card", "") or "—"
+    tp = get_setting("test_proxy", "") or "—"
     return (
         f"{pe('shield')} <b>Admin Panel</b>\n{divider()}\n"
         f"{pe('bolt')} <b>Status</b> · {'🔒 Locked' if get_setting('bot_locked','0')=='1' else '🟢 Active'}\n"
@@ -780,6 +900,8 @@ def admin_text():
         f"{pe('send')} <b>Feedback</b> · <code>{esc(str(fb)[:30])}</code>\n"
         f"{pe('bell')} <b>Notify</b> · <code>{esc(str(notify)[:30])}</code>\n"
         f"{pe('globe')} <b>Worker</b> · <code>{esc(str(worker)[:40])}</code>\n"
+        f"{pe('card')} <b>Test Card</b> · <code>{esc(str(tc)[:30])}</code>\n"
+        f"{pe('globe')} <b>Test Proxy</b> · <code>{esc(str(tp)[:30])}</code>\n"
         f"{divider()}\n{pe('user')} {DEV_TAG}"
     )
 
@@ -876,15 +998,11 @@ async def do_single(msg: Message, cc: str, uid: int):
     async def anim():
         i = 0
         while not stop.is_set():
-            try:
-                await m.edit_text(fmt_loading(cc, SPIN[i % 4]))
-            except Exception:
-                pass
+            try: await m.edit_text(fmt_loading(cc, SPIN[i % 4]))
+            except Exception: pass
             i += 1
-            try:
-                await asyncio.wait_for(stop.wait(), timeout=0.8)
-            except asyncio.TimeoutError:
-                pass
+            try: await asyncio.wait_for(stop.wait(), timeout=0.8)
+            except asyncio.TimeoutError: pass
 
     task = asyncio.create_task(anim())
     try:
@@ -992,8 +1110,7 @@ async def do_mass(msg: Message, cards: List[str], uid: int):
                 try:
                     await prog.edit_text(fmt_progress(done, total, counts, now - start),
                                          reply_markup=kb_cancel())
-                except TelegramBadRequest:
-                    pass
+                except TelegramBadRequest: pass
 
     try:
         await asyncio.gather(*(one(c) for c in cards))
@@ -1012,25 +1129,39 @@ async def do_mass(msg: Message, cards: List[str], uid: int):
             )
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  FILE HANDLERS
+#  BULK FILE HANDLERS
 # ══════════════════════════════════════════════════════════════════════════════
-async def handle_txt_file(msg: Message, doc, uid: int):
-    try:
-        buf = await bot.download(doc.file_id)
-        raw = buf.read().decode("utf-8", "ignore")
-    except Exception as e:
-        return await msg.answer(f"{pe('error1')} File error: {esc(e)}")
-    cards = parse_cards(raw)
-    if not cards:
-        return await msg.answer(f"{pe('error1')} No valid cards found")
-    await do_mass(msg, cards, uid)
+async def _bulk_add_sites(msg: Message, raw: str, uid: int):
+    sites = [s.strip() for s in re.split(r"[\r\n,;]+", raw) if s.strip() and not s.strip().startswith("#")]
+    if not sites:
+        return await msg.answer(f"{pe('error1')} No sites found")
+    added, revived, failed = 0, 0, 0
+    for s in sites:
+        r = add_site(s, uid)
+        if r == "added": added += 1
+        elif r == "revived": revived += 1
+        else: failed += 1
+    lines = [f"{pe('globe')} <b>Sites Added</b>\n{divider()}"]
+    if added: lines.append(f"✅ New: <b>{added}</b>")
+    if revived: lines.append(f"🔄 Revived: <b>{revived}</b>")
+    if failed: lines.append(f"❌ Invalid: <b>{failed}</b>")
+    lines.append(f"{divider()}\n{pe('user')} {DEV_TAG}")
+    await msg.answer("\n".join(lines))
 
-async def handle_proxies_file(msg: Message, doc, uid: int):
-    try:
-        buf = await bot.download(doc.file_id)
-        raw = buf.read().decode("utf-8", "ignore")
-    except Exception as e:
-        return await msg.answer(f"{pe('error1')} File error: {esc(e)}")
+async def _bulk_del_sites(msg: Message, raw: str, uid: int):
+    sites = [s.strip() for s in re.split(r"[\r\n,;]+", raw) if s.strip()]
+    if not sites:
+        return await msg.answer(f"{pe('error1')} No sites found")
+    deleted, missing = 0, 0
+    for s in sites:
+        if del_site(s): deleted += 1
+        else: missing += 1
+    await msg.answer(
+        f"{pe('cross')} <b>Sites Deleted</b>\n{divider()}\n"
+        f"✅ Deleted: <b>{deleted}</b>\n❌ Not found: <b>{missing}</b>\n{divider()}\n{pe('user')} {DEV_TAG}"
+    )
+
+async def _bulk_add_proxies(msg: Message, raw: str, uid: int):
     proxies = parse_proxies(raw)
     if not proxies:
         return await msg.answer(f"{pe('error1')} No valid proxies")
@@ -1041,6 +1172,51 @@ async def handle_proxies_file(msg: Message, doc, uid: int):
         f"{pe('approve2')} <b>LIVE</b> · {len(live)}\n"
         f"{pe('decline1')} <b>DEAD</b> · {len(dead)}\n{divider()}\n{pe('user')} {DEV_TAG}"
     )
+
+async def handle_txt_file(msg: Message, doc, uid: int):
+    try:
+        buf = await bot.download(doc.file_id)
+        raw = buf.read().decode("utf-8", "ignore")
+    except Exception as e:
+        return await msg.answer(f"{pe('error1')} File error: {esc(e)}")
+    fname = (doc.file_name or "").lower()
+
+    # Filename hints (admin only for sites)
+    if "site" in fname and is_admin(uid):
+        return await _bulk_add_sites(msg, raw, uid)
+    if "proxy" in fname:
+        return await _bulk_add_proxies(msg, raw, uid)
+
+    # Try cards first (most common)
+    cards = parse_cards(raw)
+    if cards:
+        return await do_mass(msg, cards, uid)
+
+    # Try sites if admin — strict: no pipe, no @, has dot, no port
+    if is_admin(uid):
+        site_candidates = []
+        for line in re.split(r"[\r\n,;]+", raw):
+            s = line.strip()
+            if (s and "." in s and "|" not in s and "@" not in s
+                    and ":" not in s and not s.startswith("#")):
+                site_candidates.append(s)
+        if site_candidates:
+            return await _bulk_add_sites(msg, raw, uid)
+
+    # Fallback: proxies
+    proxies = parse_proxies(raw)
+    if proxies:
+        return await _bulk_add_proxies(msg, raw, uid)
+
+    return await msg.answer(f"{pe('error1')} No valid data found (cards/sites/proxies)")
+
+async def handle_proxies_file(msg: Message, doc, uid: int):
+    try:
+        buf = await bot.download(doc.file_id)
+        raw = buf.read().decode("utf-8", "ignore")
+    except Exception as e:
+        return await msg.answer(f"{pe('error1')} File error: {esc(e)}")
+    await _bulk_add_proxies(msg, raw, uid)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  /start ANIMATION
@@ -1152,7 +1328,8 @@ async def cmd_setproxy(msg: Message):
     arg = (msg.text or "").split(maxsplit=1)
     if len(arg) < 2:
         _pending_state[uid] = {"type": "setproxy"}
-        return await msg.answer(f"{pe('plus')} <b>Send proxy list (one per line) or upload .txt</b>\nUse /cancel to abort.")
+        return await msg.answer(
+            f"{pe('plus')} <b>Send proxy list (one per line) or upload .txt</b>\nUse /cancel to abort.")
     p = norm_proxy(arg[1].strip())
     if not p:
         return await msg.answer(f"{pe('error1')} Invalid proxy")
@@ -1242,20 +1419,34 @@ async def cmd_addsite(msg: Message, uid: int = None):
         return
     arg = (msg.text or "").split(maxsplit=1)
     if len(arg) < 2:
-        return await msg.answer("Usage: /addsite &lt;url&gt;")
-    ok = add_site(arg[1].strip(), uid)
-    await msg.answer(f"{pe('check')} <b>Site added</b>" if ok else f"{pe('error1')} Invalid site")
+        _pending_state[uid] = {"type": "addsite"}
+        return await msg.answer(
+            f"{pe('globe')} <b>Add Site(s)</b>\n{divider()}\n"
+            f"Send one per line / comma-separated / upload a .txt file.\n"
+            f"Use /cancel to abort."
+        )
+    await _bulk_add_sites(msg, arg[1], uid)
 
 @router.message(Command("sites"))
 async def cmd_sites(msg: Message, uid: int = None):
     uid = uid if uid is not None else msg.from_user.id
     if not is_admin(uid):
         return
-    sites = get_sites()
-    if not sites:
+    rows = get_sites_all()
+    if not rows:
         return await msg.answer(f"{pe('error1')} No sites configured")
-    body = "\n".join(f"{pe('globe')} <code>{esc(s)}</code>" for s in sites[:50])
-    await msg.answer(f"{pe('globe')} <b>Sites ({len(sites)})</b>\n{divider()}\n{body}")
+    lines = [f"{pe('globe')} <b>Sites ({len(rows)})</b>\n{divider()}"]
+    for r in rows[:50]:
+        st = r["status"]
+        icon = "🟢" if st == "live" else ("🔴" if st == "dead" else "⚪")
+        price = r["price"] or 0
+        price_str = f"{price:.2f} {r['currency']}" if price > 0 else "—"
+        lines.append(f"{icon} <code>{esc(r['url'])}</code> · <b>{price_str}</b>")
+    if len(rows) > 50:
+        lines.append(f"<i>... and {len(rows)-50} more</i>")
+    lines.append(f"{divider()}\n{pe('user')} {DEV_TAG}")
+    out = "\n".join(lines)
+    await msg.answer(out[:4000])
 
 @router.message(Command("delsite"))
 async def cmd_delsite(msg: Message, uid: int = None):
@@ -1264,31 +1455,152 @@ async def cmd_delsite(msg: Message, uid: int = None):
         return
     arg = (msg.text or "").split(maxsplit=1)
     if len(arg) < 2:
-        return await msg.answer("Usage: /delsite &lt;url&gt;")
-    ok = del_site(arg[1])
-    await msg.answer(f"{pe('check')} <b>Site deleted</b>" if ok else f"{pe('error1')} <b>Site not found</b>")
+        _pending_state[uid] = {"type": "delsite"}
+        return await msg.answer(
+            f"{pe('cross')} <b>Remove Site(s)</b>\n"
+            f"Send one per line / comma-separated / upload a .txt file.\n"
+            f"Use /cancel to abort."
+        )
+    await _bulk_del_sites(msg, arg[1], uid)
 
 @router.message(Command("checksites"))
 async def cmd_checksites(msg: Message, uid: int = None):
     uid = uid if uid is not None else msg.from_user.id
     if not is_admin(uid):
         return
-    sites = get_sites()
-    if not sites:
+    rows = get_sites_all()
+    if not rows:
         return await msg.answer(f"{pe('error1')} No sites configured")
-    m = await msg.answer(f"{pe('loading')} <b>Checking {len(sites)} site(s)...</b>")
+
+    test_card = normalize_cc(get_setting("test_card", DEFAULT_TEST_CARD))
+    if not test_card:
+        return await msg.answer(
+            f"{pe('error1')} <b>Invalid test card in settings</b>\n"
+            f"Use /setsitecard to set a valid card."
+        )
+    test_proxy = get_setting("test_proxy", "")
+    if not test_proxy:
+        # Fallback to first live proxy of owner
+        owner_proxies = get_live_proxies(OWNER_ID)
+        if owner_proxies:
+            test_proxy = owner_proxies[0]
+
+    total = len(rows)
+    m = await msg.answer(
+        f"{pe('loading')} <b>API Site Check · 0/{total}</b>\n"
+        f"<blockquote>Test card: <code>{esc(test_card)}</code>\n"
+        f"Proxy: <code>{esc(test_proxy or 'none')}</code></blockquote>"
+    )
+
+    results: List[Dict[str, Any]] = []
+    done = 0
+    last_edit = 0.0
     sem = asyncio.Semaphore(SITE_CHECK_CONC)
-    results = []
-    async def one(s):
+
+    async def one(row):
+        nonlocal done, last_edit
+        site_url = row["url"]
         async with sem:
-            results.append((s, await check_site_live(s)))
-    await asyncio.gather(*(one(s) for s in sites))
-    lines = [f"{pe('globe')} <b>Site Status</b>\n{divider()}"]
-    for s, ok in results:
-        lines.append(f"{pe('approve2') if ok else pe('decline1')} <code>{esc(s)}</code>")
+            res = await check_site_via_api(site_url, test_card, test_proxy)
+        info = determine_site_status(res)
+        update_site_check(site_url, info["status"], info["price"], info["currency"])
+        results.append({
+            "url": site_url,
+            "status": info["status"],
+            "price": info["price"],
+            "currency": info["currency"],
+            "cls": res.get("cls", "error"),
+            "response": res.get("response", ""),
+        })
+        done += 1
+        now = time.time()
+        if now - last_edit >= 2.0 and done < total:
+            last_edit = now
+            try:
+                await m.edit_text(
+                    f"{pe('loading')} <b>API Site Check · {done}/{total}</b>\n"
+                    f"<code>{_bar(done * 100 / total)}</code>"
+                )
+            except TelegramBadRequest: pass
+
+    await asyncio.gather(*(one(r) for r in rows))
+
+    live_cnt = sum(1 for r in results if r["status"] == "live")
+    dead_cnt = sum(1 for r in results if r["status"] == "dead")
+    unknown_cnt = sum(1 for r in results if r["status"] == "unknown")
+
+    # Sort: live first (by price desc), then unknown, then dead
+    def sort_key(r):
+        order = {"live": 0, "unknown": 1, "dead": 2}
+        return (order.get(r["status"], 3), -r["price"])
+    results.sort(key=sort_key)
+
+    lines = [
+        f"{pe('check')} <b>Site Check Complete</b>\n{divider()}",
+        f"🟢 Live: <b>{live_cnt}</b> · ⚪ Unknown: <b>{unknown_cnt}</b> · 🔴 Dead: <b>{dead_cnt}</b>",
+        divider(),
+    ]
+    for r in results[:30]:
+        if r["status"] == "live":
+            icon = "🟢"
+            price_str = f"{r['price']:.2f} {r['currency']}" if r["price"] > 0 else "—"
+        elif r["status"] == "dead":
+            icon = "🔴"
+            price_str = "dead"
+        else:
+            icon = "⚪"
+            price_str = r["cls"]
+        lines.append(f"{icon} <code>{esc(r['url'])}</code> · <b>{price_str}</b>")
+    if len(results) > 30:
+        lines.append(f"<i>... and {len(results)-30} more</i>")
     lines.append(f"{divider()}\n{pe('user')} {DEV_TAG}")
-    try: await m.edit_text("\n".join(lines))
-    except Exception: await msg.answer("\n".join(lines))
+
+    out = "\n".join(lines)[:4000]
+    try: await m.edit_text(out)
+    except Exception: await msg.answer(out)
+
+@router.message(Command("setsitecard"))
+async def cmd_setsitecard(msg: Message, uid: int = None):
+    uid = uid if uid is not None else msg.from_user.id
+    if not is_admin(uid):
+        return
+    arg = (msg.text or "").split(maxsplit=1)
+    if len(arg) < 2:
+        cur = get_setting("test_card", DEFAULT_TEST_CARD)
+        return await msg.answer(
+            f"{pe('card')} <b>Test Card for Site Check</b>\n"
+            f"Current: <code>{esc(cur)}</code>\n"
+            f"Usage: <code>/setsitecard 4111111111111111|12|30|123</code>"
+        )
+    cc = normalize_cc(arg[1].strip())
+    if not cc:
+        return await msg.answer(f"{pe('error1')} Invalid card format")
+    set_setting("test_card", cc)
+    await msg.answer(f"{pe('check')} <b>Test card set</b>\n<code>{esc(cc)}</code>")
+
+@router.message(Command("setsiteproxy"))
+async def cmd_setsiteproxy(msg: Message, uid: int = None):
+    uid = uid if uid is not None else msg.from_user.id
+    if not is_admin(uid):
+        return
+    arg = (msg.text or "").split(maxsplit=1)
+    if len(arg) < 2:
+        cur = get_setting("test_proxy", "")
+        return await msg.answer(
+            f"{pe('globe')} <b>Test Proxy for Site Check</b>\n"
+            f"Current: <code>{esc(cur or 'none')}</code>\n"
+            f"Usage: <code>/setsiteproxy host:port:user:pass</code>\n"
+            f"Send <code>-</code> to clear (use first live owner proxy)."
+        )
+    raw = arg[1].strip()
+    if raw == "-":
+        set_setting("test_proxy", "")
+        return await msg.answer(f"{pe('check')} Test proxy cleared")
+    p = norm_proxy(raw)
+    if not p:
+        return await msg.answer(f"{pe('error1')} Invalid proxy")
+    set_setting("test_proxy", p)
+    await msg.answer(f"{pe('check')} <b>Test proxy set</b>\n<code>{esc(p)}</code>")
 
 @router.message(Command("channels"))
 async def cmd_channels(msg: Message, uid: int = None):
@@ -1437,13 +1749,17 @@ async def cmd_addadmin(msg: Message, uid: int = None):
         return await msg.answer(f"{pe('error1')} Owner only")
     arg = (msg.text or "").split(maxsplit=1)
     if len(arg) < 2:
-        return await msg.answer("Usage: /addadmin &lt;uid&gt;")
-    try: u = int(arg[1])
-    except ValueError: return await msg.answer("Invalid uid")
-    with db() as c:
-        c.execute("INSERT OR IGNORE INTO admins(uid,added_by,ts) VALUES (?,?,?)",
-                  (u, uid, datetime.now(timezone.utc).isoformat()))
-    await msg.answer(f"{pe('check')} <b>Admin added</b> <code>{u}</code>")
+        return await msg.answer("Usage: /addadmin &lt;uid1&gt; [uid2 ...]\nOne per line, comma, or space separated.")
+    uids = re.findall(r"\d+", arg[1])
+    if not uids:
+        return await msg.answer("No valid UIDs found")
+    added = 0
+    for u in uids:
+        with db() as c:
+            n = c.execute("INSERT OR IGNORE INTO admins(uid,added_by,ts) VALUES (?,?,?)",
+                          (int(u), uid, datetime.now(timezone.utc).isoformat())).rowcount
+        if n > 0: added += 1
+    await msg.answer(f"{pe('check')} <b>Admins added</b> · {added}")
 
 @router.message(Command("addowner"))
 async def cmd_addowner(msg: Message, uid: int = None):
@@ -1452,13 +1768,17 @@ async def cmd_addowner(msg: Message, uid: int = None):
         return await msg.answer(f"{pe('error1')} Owner only")
     arg = (msg.text or "").split(maxsplit=1)
     if len(arg) < 2:
-        return await msg.answer("Usage: /addowner &lt;uid&gt;")
-    try: u = int(arg[1])
-    except ValueError: return await msg.answer("Invalid uid")
-    with db() as c:
-        c.execute("INSERT OR IGNORE INTO owners(uid,added_by,ts) VALUES (?,?,?)",
-                  (u, uid, datetime.now(timezone.utc).isoformat()))
-    await msg.answer(f"{pe('check')} <b>Owner added</b> <code>{u}</code>")
+        return await msg.answer("Usage: /addowner &lt;uid1&gt; [uid2 ...]")
+    uids = re.findall(r"\d+", arg[1])
+    if not uids:
+        return await msg.answer("No valid UIDs found")
+    added = 0
+    for u in uids:
+        with db() as c:
+            n = c.execute("INSERT OR IGNORE INTO owners(uid,added_by,ts) VALUES (?,?,?)",
+                          (int(u), uid, datetime.now(timezone.utc).isoformat())).rowcount
+        if n > 0: added += 1
+    await msg.answer(f"{pe('check')} <b>Owners added</b> · {added}")
 
 @router.message(Command("totalusers"))
 async def cmd_totalusers(msg: Message, uid: int = None):
@@ -1523,21 +1843,19 @@ async def _add_force_channel(chat_ref: str):
 
 async def _process_admin_input(msg: Message, uid: int, state: dict, text: str):
     t = state.get("type")
+
     if t == "setproxy":
-        proxies = parse_proxies(text)
-        if not proxies:
-            return await msg.answer(f"{pe('error1')} No valid proxies")
-        m = await msg.answer(f"{pe('loading')} <b>Validating {len(proxies)} proxies...</b>")
-        live, dead = await validate_and_save_proxies(uid, proxies)
-        return await m.edit_text(
-            f"{pe('check')} <b>Proxy Validator · Done</b>\n{divider()}\n"
-            f"{pe('approve2')} <b>LIVE</b> · {len(live)}\n"
-            f"{pe('decline1')} <b>DEAD</b> · {len(dead)}\n{divider()}\n{pe('user')} {DEV_TAG}")
+        await _bulk_add_proxies(msg, text, uid)
+        return
 
     if not is_admin(uid):
         return await msg.answer(f"{pe('error1')} Admin only")
 
-    if t == "fj_add":
+    if t == "addsite":
+        await _bulk_add_sites(msg, text, uid)
+    elif t == "delsite":
+        await _bulk_del_sites(msg, text, uid)
+    elif t == "fj_add":
         ok, info = await _add_force_channel(text.strip())
         if ok:
             await msg.answer(f"{pe('check')} <b>Channel added</b>\n<code>{esc(info)}</code>")
@@ -1555,20 +1873,42 @@ async def _process_admin_input(msg: Message, uid: int, state: dict, text: str):
             n = c.execute("DELETE FROM force_channels WHERE chat_id=?", (chat_id,)).rowcount
         await msg.answer(f"{pe('check')} Removed {n} channel(s) · <code>{esc(chat_id)}</code>")
     elif t == "hit_channel":
-        set_setting("hit_log_channel", text.strip())
-        await msg.answer(f"{pe('check')} Hit log channel set: <code>{esc(text.strip())}</code>")
+        val = text.strip()
+        if val == "-": val = ""
+        set_setting("hit_log_channel", val)
+        await msg.answer(f"{pe('check')} Hit log channel: <code>{esc(val or 'disabled')}</code>")
     elif t == "feedback_group":
-        set_setting("feedback_group", text.strip())
-        await msg.answer(f"{pe('check')} Feedback group set: <code>{esc(text.strip())}</code>")
+        val = text.strip()
+        if val == "-": val = ""
+        set_setting("feedback_group", val)
+        await msg.answer(f"{pe('check')} Feedback group: <code>{esc(val or 'disabled')}</code>")
     elif t == "notify_channel":
-        set_setting("notify_channel", text.strip())
-        await msg.answer(f"{pe('check')} Notify channel set: <code>{esc(text.strip())}</code>")
+        val = text.strip()
+        if val == "-": val = ""
+        set_setting("notify_channel", val)
+        await msg.answer(f"{pe('check')} Notify channel: <code>{esc(val or 'disabled')}</code>")
     elif t == "worker_url":
         set_setting("worker_url", text.strip())
         await msg.answer(f"{pe('check')} Worker URL set: <code>{esc(text.strip())}</code>")
     elif t == "worker_key":
         set_setting("worker_key", text.strip())
         await msg.answer(f"{pe('check')} Worker key saved")
+    elif t == "testcard":
+        cc = normalize_cc(text.strip())
+        if not cc:
+            return await msg.answer(f"{pe('error1')} Invalid card format\n<code>num|mm|yy|cvv</code>")
+        set_setting("test_card", cc)
+        await msg.answer(f"{pe('check')} Test card set: <code>{esc(cc)}</code>")
+    elif t == "testproxy":
+        val = text.strip()
+        if val == "-":
+            set_setting("test_proxy", "")
+            return await msg.answer(f"{pe('check')} Test proxy cleared")
+        p = norm_proxy(val)
+        if not p:
+            return await msg.answer(f"{pe('error1')} Invalid proxy")
+        set_setting("test_proxy", p)
+        await msg.answer(f"{pe('check')} Test proxy set: <code>{esc(p)}</code>")
     else:
         await msg.answer(f"{pe('error1')} Unknown state")
 
@@ -1636,8 +1976,7 @@ async def handle_cb(cb: CallbackQuery):
             await cb.answer("Admin only", show_alert=True)
             return
         if cb.message:
-            try:
-                await cb.message.edit_text(admin_text(), reply_markup=admin_kb())
+            try: await cb.message.edit_text(admin_text(), reply_markup=admin_kb())
             except TelegramBadRequest:
                 await cb.message.answer(admin_text(), reply_markup=admin_kb())
         await cb.answer()
@@ -1672,6 +2011,24 @@ async def handle_cb(cb: CallbackQuery):
                     await cb.message.answer(
                         f"{pe('warn')} <b>Bot Settings</b>\n{divider()}",
                         reply_markup=settings_kb())
+            await cb.answer()
+            return
+
+        if action == "addsite":
+            _pending_state[uid] = {"type": "addsite"}
+            await cb.message.answer(
+                f"{pe('globe')} <b>Add Site(s)</b>\n{divider()}\n"
+                f"Send one per line / comma-separated / upload .txt file.\n"
+                f"Use /cancel to abort.")
+            await cb.answer()
+            return
+
+        if action == "delsite":
+            _pending_state[uid] = {"type": "delsite"}
+            await cb.message.answer(
+                f"{pe('cross')} <b>Remove Site(s)</b>\n"
+                f"Send one per line / comma-separated / upload .txt file.\n"
+                f"Use /cancel to abort.")
             await cb.answer()
             return
 
@@ -1751,14 +2108,33 @@ async def handle_cb(cb: CallbackQuery):
         if action == "workerkey":
             _pending_state[uid] = {"type": "worker_key"}
             await cb.message.answer(
-                f"{pe('key')} <b>Worker Key</b>\n"
-                f"Send API key.\nUse /cancel to abort.")
+                f"{pe('key')} <b>Worker Key</b>\nSend API key.\nUse /cancel to abort.")
+            await cb.answer()
+            return
+
+        if action == "testcard":
+            _pending_state[uid] = {"type": "testcard"}
+            cur = get_setting("test_card", DEFAULT_TEST_CARD)
+            await cb.message.answer(
+                f"{pe('card')} <b>Test Card</b>\n{divider()}\n"
+                f"Current: <code>{esc(cur)}</code>\n\n"
+                f"Send new card in format <code>num|mm|yy|cvv</code>\n"
+                f"Example: <code>4111111111111111|12|30|123</code>\nUse /cancel to abort.")
+            await cb.answer()
+            return
+
+        if action == "testproxy":
+            _pending_state[uid] = {"type": "testproxy"}
+            cur = get_setting("test_proxy", "")
+            await cb.message.answer(
+                f"{pe('globe')} <b>Test Proxy</b>\n{divider()}\n"
+                f"Current: <code>{esc(cur or 'none')}</code>\n\n"
+                f"Send proxy in format <code>host:port:user:pass</code>\n"
+                f"Send <code>-</code> to clear (use first live owner proxy)\nUse /cancel to abort.")
             await cb.answer()
             return
 
         mapping = {
-            "addsite": "Usage: /addsite &lt;url&gt;",
-            "delsite": "Usage: /delsite &lt;url&gt;",
             "giveplan": "Usage: /giveplan &lt;uid&gt; &lt;plan&gt; &lt;days&gt;",
             "givecredit": "Usage: /givecredit &lt;uid&gt; &lt;amt&gt;",
             "bc": "Usage: /broadcast &lt;text&gt;",
@@ -1789,14 +2165,25 @@ async def handle_doc(msg: Message):
     doc = msg.document
     fname = (doc.file_name or "").lower()
     pending = _pending_state.get(uid)
-    if pending and pending.get("type") != "setproxy":
-        return await msg.answer(f"{pe('warn')} Please send text, or /cancel to abort.")
+
+    if pending:
+        ptype = pending.get("type")
+        _pending_state.pop(uid, None)
+        try:
+            buf = await bot.download(doc.file_id)
+            raw = buf.read().decode("utf-8", "ignore")
+        except Exception as e:
+            return await msg.answer(f"{pe('error1')} File error: {esc(e)}")
+        if ptype == "setproxy":
+            return await _bulk_add_proxies(msg, raw, uid)
+        if ptype == "addsite":
+            return await _bulk_add_sites(msg, raw, uid)
+        if ptype == "delsite":
+            return await _bulk_del_sites(msg, raw, uid)
+        return await msg.answer(f"{pe('warn')} Pending action doesn't accept files.")
+
     if fname.endswith((".txt", ".csv", ".log")):
-        if (pending and pending.get("type") == "setproxy") or "proxy" in fname:
-            _pending_state.pop(uid, None)
-            await handle_proxies_file(msg, doc, uid)
-        else:
-            await handle_txt_file(msg, doc, uid)
+        await handle_txt_file(msg, doc, uid)
 
 @router.message(F.text)
 async def handle_text(msg: Message):
@@ -1860,10 +2247,9 @@ async def main():
         BotCommand(command="admin", description="Admin panel"),
     ])
 
-    # ✅ FIX: clear any stale webhook before polling (this was causing TelegramConflictError)
     try:
         await bot.delete_webhook(drop_pending_updates=True)
-        log.info("webhook cleared (drop_pending_updates=True)")
+        log.info("webhook cleared")
     except Exception as e:
         log.warning(f"delete_webhook failed: {e}")
 
